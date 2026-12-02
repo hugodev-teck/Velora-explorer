@@ -84,6 +84,11 @@ class App extends Gtk.Application {
                 background-color: alpha(@theme_fg_color, 0.14);
             }
 
+            popover.menu button.modelbutton:disabled,
+            popover.menu button.modelbutton:disabled label {
+                opacity: 0.90;
+            }
+
             popover.menu separator {
                 margin: 4px 8px;
             }
@@ -1871,6 +1876,96 @@ class App extends Gtk.Application {
             columnView.connect('activate', (view, position) => openFileItem(fileStore.get_item(position), false));
             gridView.connect('activate', (view, position) => openFileItem(fileStore.get_item(position), false));
 
+            const queryFilePermissions = (file) => {
+                let info = null;
+                try {
+                    info = file.query_info(
+                        'access::can-read,access::can-write,access::can-execute,access::can-delete,access::can-rename,access::can-trash,unix::mode',
+                        Gio.FileQueryInfoFlags.NONE,
+                        null
+                    );
+                } catch (e) {}
+
+                const getBooleanAttribute = (name) => {
+                    if (!info) return null;
+                    try {
+                        if (typeof info.has_attribute === 'function' && !info.has_attribute(name)) return null;
+                        return info.get_attribute_boolean(name);
+                    } catch (e) {
+                        return null;
+                    }
+                };
+
+                const testLocalAccess = (flag) => {
+                    const path = file.get_path();
+                    if (!path) return null;
+                    try {
+                        const test = GLib.find_program_in_path('test');
+                        if (!test) return null;
+                        const result = GLib.spawn_sync(null, [test, flag, path], null, GLib.SpawnFlags.SEARCH_PATH, null);
+                        return result && result[0] ? result[3] === 0 : null;
+                    } catch (e) {
+                        return null;
+                    }
+                };
+
+                let canRead = getBooleanAttribute('access::can-read');
+                if (canRead === null) canRead = testLocalAccess('-r');
+                if (canRead === null) canRead = true;
+
+                let canWrite = getBooleanAttribute('access::can-write');
+                if (canWrite === null) canWrite = testLocalAccess('-w');
+                if (canWrite === null) canWrite = true;
+
+                let canExecute = getBooleanAttribute('access::can-execute');
+                if (canExecute === null) canExecute = testLocalAccess('-x');
+                if (canExecute === null) canExecute = true;
+
+                const canDelete = getBooleanAttribute('access::can-delete');
+                const canTrash = getBooleanAttribute('access::can-trash');
+                const canRename = getBooleanAttribute('access::can-rename');
+
+                return { canRead, canWrite, canExecute, canDelete, canTrash, canRename };
+            };
+
+            const canCreateInDirectory = (directory) => {
+                if (!directory) return false;
+                const permissions = queryFilePermissions(directory);
+                return permissions.canWrite && permissions.canExecute;
+            };
+
+            const canRenameSelectedFiles = (files) => {
+                if (!files || files.length === 0 || !currentDir) return false;
+                const parentPermissions = queryFilePermissions(currentDir);
+                if (!parentPermissions.canWrite || !parentPermissions.canExecute) return false;
+
+                return files.every(fileItem => {
+                    const permissions = queryFilePermissions(fileItem.file);
+                    return permissions.canRename !== false;
+                });
+            };
+
+            const canCutSelectedFiles = (files) => {
+                if (!canRenameSelectedFiles(files)) return false;
+
+                return files.every(fileItem => {
+                    const permissions = queryFilePermissions(fileItem.file);
+                    return permissions.canTrash !== false && permissions.canDelete !== false;
+                });
+            };
+
+            const canDeleteSelectedFiles = (files) => {
+                if (!files || files.length === 0 || !currentDir) return false;
+                const parentPermissions = queryFilePermissions(currentDir);
+
+                return files.every(fileItem => {
+                    const permissions = queryFilePermissions(fileItem.file);
+                    if (permissions.canTrash === true || permissions.canDelete === true) return true;
+                    if (permissions.canTrash === false && permissions.canDelete === false) return false;
+                    return parentPermissions.canWrite && parentPermissions.canExecute;
+                });
+            };
+
             const attachRightClick = (widget) => {
                 const activateWindowAction = (name) => {
                     const action = window.lookup_action(name);
@@ -1903,14 +1998,17 @@ class App extends Gtk.Application {
                     menuBox.add_css_class('menu-list');
                     popover.set_child(menuBox);
 
-                    const addMenuItem = (targetBox, label, callback) => {
+                    const addMenuItem = (targetBox, label, callback, enabled = true) => {
                         const button = new Gtk.Button({ hexpand: true, halign: Gtk.Align.FILL });
                         button.add_css_class('flat');
                         button.add_css_class('modelbutton');
+                        button.set_sensitive(enabled);
+                        if (!enabled) button.set_tooltip_text('Action indisponible : droits insuffisants');
                         const text = new Gtk.Label({ label, xalign: 0, hexpand: true });
                         text.add_css_class('modelbutton-label');
                         button.set_child(text);
                         button.connect('clicked', () => {
+                            if (!button.get_sensitive()) return;
                             popover.popdown();
                             callback();
                         });
@@ -1953,7 +2051,7 @@ class App extends Gtk.Application {
                             if (item.separator) {
                                 addSeparator(submenuBox);
                             } else {
-                                addMenuItem(submenuBox, item.label, item.callback);
+                                addMenuItem(submenuBox, item.label, item.callback, item.enabled !== false);
                             }
                         }
                         targetBox.append(menuButton);
@@ -1962,26 +2060,34 @@ class App extends Gtk.Application {
                     const selectedFiles = getSelectedFiles();
 
                     if (selectedFiles.length > 0) {
-                        addMenuItem(menuBox, "Ouvrir", () => openSelected());
-                        addMenuItem(menuBox, "Ouvrir avec...", () => openWithSelected());
+                        const allReadable = selectedFiles.every(fileItem => queryFilePermissions(fileItem.file).canRead);
+                        const canCut = canCutSelectedFiles(selectedFiles);
+                        const canCopy = allReadable;
+                        const canRename = selectedFiles.length === 1 && canRenameSelectedFiles(selectedFiles);
+                        const canDelete = canDeleteSelectedFiles(selectedFiles);
+
+                        addMenuItem(menuBox, "Ouvrir", () => openSelected(), allReadable);
+                        addMenuItem(menuBox, "Ouvrir avec...", () => openWithSelected(), allReadable);
                         if (selectedFiles.length === 1 && selectedFiles[0].info.get_file_type() === Gio.FileType.DIRECTORY) {
-                            addMenuItem(menuBox, "Ouvrir dans le terminal", () => activateWindowAction('open-terminal'));
+                            const directoryPermissions = queryFilePermissions(selectedFiles[0].file);
+                            addMenuItem(menuBox, "Ouvrir dans le terminal", () => activateWindowAction('open-terminal'), directoryPermissions.canExecute);
                         }
                         addSeparator(menuBox);
 
-                        addMenuItem(menuBox, "Couper", () => activateWindowAction('cut'));
-                        addMenuItem(menuBox, "Copier", () => activateWindowAction('copy'));
+                        addMenuItem(menuBox, "Couper", () => activateWindowAction('cut'), canCut);
+                        addMenuItem(menuBox, "Copier", () => activateWindowAction('copy'), canCopy);
 
                         if (selectedFiles.length === 1) {
-                            addMenuItem(menuBox, "Renommer", () => activateWindowAction('rename'));
+                            addMenuItem(menuBox, "Renommer", () => activateWindowAction('rename'), canRename);
                         }
 
-                        addMenuItem(menuBox, "Supprimer", () => activateWindowAction('delete'));
+                        addMenuItem(menuBox, "Supprimer", () => activateWindowAction('delete'), canDelete);
                         addSeparator(menuBox);
                     }
 
                     if (this.clipboard && this.clipboard.files && this.clipboard.files.length > 0) {
-                        addMenuItem(menuBox, `Coller (${this.clipboard.files.length})`, () => activateWindowAction('paste'));
+                        const canPaste = canCreateInDirectory(currentDir);
+                        addMenuItem(menuBox, `Coller (${this.clipboard.files.length})`, () => activateWindowAction('paste'), canPaste);
                         addSeparator(menuBox);
                     }
 
@@ -1996,14 +2102,15 @@ class App extends Gtk.Application {
                     createSubmenu(menuBox, "Regrouper par", [
                         { label: "Aucun", callback: () => activateWindowAction('menu-action') }
                     ]);
+                    const canCreate = canCreateInDirectory(currentDir);
                     createSubmenu(menuBox, "Nouveau", [
-                        { label: "Dossier", callback: () => {
+                        { label: "Dossier", enabled: canCreate, callback: () => {
                             if (!currentDir) return;
                             promptNewName("Nouveau dossier", "Nouveau dossier", (name) => {
                                 FileOps.mkdir(currentDir, name, () => loadDirectory(currentDir.get_path(), false));
                             });
                         } },
-                        { label: "Document texte", callback: () => {
+                        { label: "Document texte", enabled: canCreate, callback: () => {
                             if (!currentDir) return;
                             promptNewName("Nouveau fichier", "Nouveau document.txt", (name) => {
                                 FileOps.mkfile(currentDir, name, () => loadDirectory(currentDir.get_path(), false));
